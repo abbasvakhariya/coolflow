@@ -26,3 +26,5 @@ public-ssr
 .env
 .env.*
 !.env.example
+
+.vercel

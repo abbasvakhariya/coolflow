@@ -1,0 +1,48 @@
+import mongoose from "mongoose";
+
+const { Schema } = mongoose;
+
+const businessSchema = new Schema({
+  name: { type: String, required: true, trim: true, maxlength: 120 },
+  ownerId: { type: Schema.Types.ObjectId, ref: "User", required: true },
+}, { timestamps: true });
+
+const userSchema = new Schema({
+  businessId: { type: Schema.Types.ObjectId, ref: "Business", required: true, index: true },
+  role: { type: String, enum: ["Owner", "Worker"], required: true },
+  name: { type: String, required: true, trim: true, maxlength: 120 },
+  title: { type: String, default: "AC technician", trim: true, maxlength: 100 },
+  email: { type: String, required: true, unique: true, lowercase: true, trim: true, index: true },
+  passwordHash: { type: String, required: true, select: false },
+  active: { type: Boolean, default: true },
+}, { timestamps: true });
+
+const customerSchema = new Schema({
+  businessId: { type: Schema.Types.ObjectId, ref: "Business", required: true, index: true },
+  name: { type: String, required: true, trim: true, maxlength: 120 },
+  email: { type: String, trim: true, lowercase: true, maxlength: 254, default: "" },
+  address: { type: String, required: true, trim: true, maxlength: 300 },
+}, { timestamps: true });
+
+const orderSchema = new Schema({
+  businessId: { type: Schema.Types.ObjectId, ref: "Business", required: true, index: true },
+  customerId: { type: Schema.Types.ObjectId, ref: "Customer", required: true },
+  customer: { type: String, required: true },
+  service: { type: String, required: true, trim: true, maxlength: 160 },
+  address: { type: String, required: true, trim: true, maxlength: 300 },
+  date: { type: String, required: true },
+  time: { type: String, required: true },
+  amount: { type: Number, required: true, min: 0, max: 10000000 },
+  status: { type: String, enum: ["Open", "In progress", "Completed"], default: "Open", index: true },
+  workerId: { type: Schema.Types.ObjectId, ref: "User", default: null, index: true },
+  worker: { type: String, default: "" },
+  createdBy: { type: Schema.Types.ObjectId, ref: "User", required: true },
+  photo: { type: String, default: "" },
+  completedAt: { type: Date, default: null },
+  completedOn: { type: String, default: "" },
+}, { timestamps: true });
+
+export const Business = mongoose.models.Business || mongoose.model("Business", businessSchema);
+export const User = mongoose.models.User || mongoose.model("User", userSchema);
+export const Customer = mongoose.models.Customer || mongoose.model("Customer", customerSchema);
+export const Order = mongoose.models.Order || mongoose.model("Order", orderSchema);

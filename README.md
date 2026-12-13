@@ -12,12 +12,17 @@ Coolflow is a React and Vite web app with a Node.js and Express API. MongoDB sto
 
 Open the Vite URL shown in the terminal. The API runs on port 3001 and Vite proxies `/api` requests to it. Register the first owner account from the sign-in screen. Owners create worker accounts from the Workers page; share each worker's temporary password with them.
 
+## Developer console
+
+The private developer console is available at `/developer` (the `/develper` spelling opens the same screen). Before signing in, run `pnpm developer:setup` in an interactive terminal. It saves the developer email and a scrypt password hash to the Git-ignored `.env`; it does not save the raw password. Add `DEVELOPER_EMAIL` and `DEVELOPER_PASSWORD_HASH` from that local `.env` to the Vercel Production environment, then redeploy. The console can create owner/business accounts and view workspace totals.
+
 ## Deploy to Vercel
 
 The project has an `/api` Node function and a Vite static frontend. Add these environment variables in Vercel Project Settings for Production, Preview, and Development as needed:
 
 - `MONGODB_URI`: your MongoDB Atlas connection string
 - `SESSION_SECRET`: a private random string of 32 or more characters
+- `DEVELOPER_EMAIL` and `DEVELOPER_PASSWORD_HASH`: create them with `pnpm developer:setup`; never put the raw developer password in source code
 - `RESEND_API_KEY`: optional, enables sending customer reminders
 - `EMAIL_FROM`: optional verified sender address used by Resend
 
@@ -38,3 +43,4 @@ Add Vercel's outbound IP access as required by your Atlas network configuration,
 - `GET /api/customers`, `POST /api/customers`, `POST /api/reminders`
 - `GET /api/orders`, `POST /api/orders`, `POST /api/orders/:id/accept`, `POST /api/orders/:id/complete`
 - `GET /api/summary`
+- `POST /api/developer/login`, `POST /api/developer/logout`, `GET /api/developer/me`, `GET /api/developer/owners`, `POST /api/developer/owners`

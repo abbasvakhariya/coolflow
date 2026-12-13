@@ -6,6 +6,7 @@ import { Business, Customer, Order, User } from "./models.js";
 
 const app = express();
 const COOKIE_NAME = "coolflow_session";
+const DEVELOPER_COOKIE_NAME = "coolflow_developer_session";
 const TOKEN_LIFETIME = 7 * 24 * 60 * 60;
 const isProduction = process.env.NODE_ENV === "production";
 
@@ -64,8 +65,8 @@ function readToken(token) {
     return body;
   } catch { return null; }
 }
-function setSession(res, user) {
-  res.cookie(COOKIE_NAME, createToken(user), {
+function setSession(res, user, cookieName = COOKIE_NAME) {
+  res.cookie(cookieName, createToken(user), {
     httpOnly: true,
     secure: isProduction,
     sameSite: "lax",
@@ -73,8 +74,8 @@ function setSession(res, user) {
     maxAge: TOKEN_LIFETIME * 1000,
   });
 }
-function clearSession(res) {
-  res.clearCookie(COOKIE_NAME, { httpOnly: true, secure: isProduction, sameSite: "lax", path: "/" });
+function clearSession(res, cookieName = COOKIE_NAME) {
+  res.clearCookie(cookieName, { httpOnly: true, secure: isProduction, sameSite: "lax", path: "/" });
 }
 async function authenticate(req, res, next) {
   try {
@@ -87,6 +88,12 @@ async function authenticate(req, res, next) {
   } catch (error) { next(error); }
 }
 const ownerOnly = (req, res, next) => req.user.role === "Owner" ? next() : res.status(403).json({ error: "Only the owner can do that." });
+async function authenticateDeveloper(req, res, next) {
+  const claims = readToken(cookieValue(req, DEVELOPER_COOKIE_NAME));
+  if (!claims || claims.role !== "Developer" || claims.sub !== "developer") return res.status(401).json({ error: "Developer sign-in required." });
+  req.developer = { email: process.env.DEVELOPER_EMAIL };
+  next();
+}
 const publicUser = user => ({ id: String(user._id), name: user.name, email: user.email, role: user.role, title: user.title || "" });
 const publicOrder = order => ({
   id: String(order._id), customerId: String(order.customerId), customer: order.customer, service: order.service,
@@ -110,6 +117,87 @@ const verifyPassword = async (password, saved) => {
 const asyncRoute = handler => (req, res, next) => Promise.resolve(handler(req, res, next)).catch(next);
 
 app.get("/api/health", asyncRoute(async (_req, res) => res.json({ status: "ok", database: "connected" })));
+
+const developerAttempts = new Map();
+app.post("/api/developer/login", asyncRoute(async (req, res) => {
+  const now = Date.now();
+  const address = req.ip || "unknown";
+  const attempts = developerAttempts.get(address);
+  if (attempts && attempts.until > now && attempts.count >= 8) return res.status(429).json({ error: "Too many sign-in attempts. Try again in 15 minutes." });
+
+  const email = String(req.body.email || "").trim().toLowerCase();
+  const password = String(req.body.password || "");
+  const expectedEmail = String(process.env.DEVELOPER_EMAIL || "").trim().toLowerCase();
+  const expectedHash = process.env.DEVELOPER_PASSWORD_HASH || "";
+  const valid = expectedEmail && expectedHash && email === expectedEmail && await verifyPassword(password, expectedHash);
+  if (!valid) {
+    const previous = attempts?.until > now ? attempts : { count: 0, until: now + 15 * 60 * 1000 };
+    developerAttempts.set(address, { count: previous.count + 1, until: previous.until });
+    return res.status(401).json({ error: "Email or password is incorrect." });
+  }
+  developerAttempts.delete(address);
+  setSession(res, { _id: "developer", businessId: "developer", role: "Developer" }, DEVELOPER_COOKIE_NAME);
+  res.json({ developer: { email: expectedEmail } });
+}));
+app.post("/api/developer/logout", (_req, res) => { clearSession(res, DEVELOPER_COOKIE_NAME); res.json({ ok: true }); });
+app.get("/api/developer/me", authenticateDeveloper, (req, res) => res.json({ developer: req.developer }));
+
+app.get("/api/developer/owners", authenticateDeveloper, asyncRoute(async (_req, res) => {
+  const businesses = await Business.find().select("name ownerId createdAt").sort({ createdAt: -1 }).lean();
+  if (!businesses.length) return res.json({ owners: [] });
+  const businessIds = businesses.map(business => business._id);
+  const [users, customerCounts, orderStats] = await Promise.all([
+    User.find({ businessId: { $in: businessIds } }).select("businessId name email role active").lean(),
+    Customer.aggregate([{ $match: { businessId: { $in: businessIds } } }, { $group: { _id: "$businessId", count: { $sum: 1 } } }]),
+    Order.aggregate([
+      { $match: { businessId: { $in: businessIds } } },
+      { $group: {
+        _id: "$businessId",
+        orders: { $sum: 1 },
+        completed: { $sum: { $cond: [{ $eq: ["$status", "Completed"] }, 1, 0] } },
+        earnings: { $sum: { $cond: [{ $eq: ["$status", "Completed"] }, "$amount", 0] } },
+      } },
+    ]),
+  ]);
+  const ownersByBusiness = new Map(users.filter(user => user.role === "Owner").map(user => [String(user.businessId), user]));
+  const workersByBusiness = new Map();
+  for (const user of users) if (user.role === "Worker") workersByBusiness.set(String(user.businessId), (workersByBusiness.get(String(user.businessId)) || 0) + 1);
+  const customersByBusiness = new Map(customerCounts.map(item => [String(item._id), item.count]));
+  const ordersByBusiness = new Map(orderStats.map(item => [String(item._id), item]));
+  res.json({ owners: businesses.map(business => {
+    const id = String(business._id);
+    const owner = ownersByBusiness.get(id);
+    const stats = ordersByBusiness.get(id);
+    return {
+      businessId: id, businessName: business.name, ownerName: owner?.name || "Owner account missing",
+      email: owner?.email || "", active: owner?.active ?? false,
+      workers: workersByBusiness.get(id) || 0, customers: customersByBusiness.get(id) || 0,
+      orders: stats?.orders || 0, completed: stats?.completed || 0, earnings: stats?.earnings || 0,
+      createdAt: business.createdAt,
+    };
+  }) });
+}));
+
+app.post("/api/developer/owners", authenticateDeveloper, asyncRoute(async (req, res) => {
+  const name = String(req.body.name || "").trim();
+  const businessName = String(req.body.businessName || "").trim();
+  const email = String(req.body.email || "").trim().toLowerCase();
+  const password = String(req.body.password || "");
+  if (name.length < 2 || businessName.length < 2 || !validEmail(email) || password.length < 8) {
+    return res.status(400).json({ error: "Enter the owner's name, business name, valid email, and a temporary password of at least 8 characters." });
+  }
+  const business = await Business.create({ name: businessName, ownerId: new mongoose.Types.ObjectId() });
+  try {
+    const owner = await User.create({ businessId: business._id, role: "Owner", name, email, title: "Business owner", passwordHash: await passwordHash(password) });
+    business.ownerId = owner._id;
+    await business.save();
+    res.status(201).json({ owner: { businessId: String(business._id), businessName, name, email } });
+  } catch (error) {
+    await Business.deleteOne({ _id: business._id });
+    if (error?.code === 11000) return res.status(409).json({ error: "An account already uses this email." });
+    throw error;
+  }
+}));
 
 app.post("/api/auth/register-owner", asyncRoute(async (req, res) => {
   const name = String(req.body.name || "").trim();

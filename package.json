@@ -6,6 +6,7 @@
     "dev": "concurrently -k -s first \"node server/start.js\" \"vite\"",
     "build": "vite build",
     "start": "node server/start.js",
+    "developer:setup": "node scripts/setup-developer.mjs",
     "typecheck": "tsc --noEmit",
     "test": "vitest --run"
   },

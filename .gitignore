@@ -3,13 +3,12 @@ logs
 *.log
 npm-debug.log*
 yarn-debug.log*
-yarn-error.log*
 pnpm-debug.log*
-lerna-debug.log*
 
 node_modules
 dist
-dist-ssr
+public
+public-ssr
 *.local
 
 # Editor directories and files
@@ -24,7 +23,7 @@ dist-ssr
 *.sw?
 
 .config/
-# Env files hold secrets (e.g. BUILDER_PRIVATE_KEY); never commit them
+# Env files hold secrets
 .env
 .env.*
 !.env.example

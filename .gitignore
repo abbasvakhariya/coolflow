@@ -23,7 +23,6 @@ public-ssr
 *.sw?
 
 .config/
-# Env files hold secrets
 .env
 .env.*
 !.env.example

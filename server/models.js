@@ -12,6 +12,7 @@ const userSchema = new Schema({
   role: { type: String, enum: ["Owner", "Worker"], required: true },
   name: { type: String, required: true, trim: true, maxlength: 120 },
   title: { type: String, default: "AC technician", trim: true, maxlength: 100 },
+  phone: { type: String, trim: true, maxlength: 30, default: "" },
   email: { type: String, required: true, unique: true, lowercase: true, trim: true, index: true },
   passwordHash: { type: String, required: true, select: false },
   active: { type: Boolean, default: true },
@@ -21,6 +22,7 @@ const customerSchema = new Schema({
   businessId: { type: Schema.Types.ObjectId, ref: "Business", required: true, index: true },
   name: { type: String, required: true, trim: true, maxlength: 120 },
   email: { type: String, trim: true, lowercase: true, maxlength: 254, default: "" },
+  phone: { type: String, trim: true, maxlength: 30, default: "" },
   address: { type: String, required: true, trim: true, maxlength: 300 },
 }, { timestamps: true });
 
@@ -28,6 +30,7 @@ const orderSchema = new Schema({
   businessId: { type: Schema.Types.ObjectId, ref: "Business", required: true, index: true },
   customerId: { type: Schema.Types.ObjectId, ref: "Customer", required: true },
   customer: { type: String, required: true },
+  customerPhone: { type: String, default: "" },
   service: { type: String, required: true, trim: true, maxlength: 160 },
   address: { type: String, required: true, trim: true, maxlength: 300 },
   date: { type: String, required: true },
@@ -37,12 +40,26 @@ const orderSchema = new Schema({
   workerId: { type: Schema.Types.ObjectId, ref: "User", default: null, index: true },
   worker: { type: String, default: "" },
   createdBy: { type: Schema.Types.ObjectId, ref: "User", required: true },
+  beforePhoto: { type: String, default: "" },
+  afterPhoto: { type: String, default: "" },
+  // Kept for orders completed by older versions of the app.
   photo: { type: String, default: "" },
   completedAt: { type: Date, default: null },
   completedOn: { type: String, default: "" },
+}, { timestamps: true });
+
+const pushSubscriptionSchema = new Schema({
+  businessId: { type: Schema.Types.ObjectId, ref: "Business", required: true, index: true },
+  userId: { type: Schema.Types.ObjectId, ref: "User", required: true, index: true },
+  endpoint: { type: String, required: true, unique: true },
+  keys: {
+    p256dh: { type: String, required: true },
+    auth: { type: String, required: true },
+  },
 }, { timestamps: true });
 
 export const Business = mongoose.models.Business || mongoose.model("Business", businessSchema);
 export const User = mongoose.models.User || mongoose.model("User", userSchema);
 export const Customer = mongoose.models.Customer || mongoose.model("Customer", customerSchema);
 export const Order = mongoose.models.Order || mongoose.model("Order", orderSchema);
+export const PushSubscription = mongoose.models.PushSubscription || mongoose.model("PushSubscription", pushSubscriptionSchema);

@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { Building2, Check, CircleDollarSign, LogOut, Plus, RefreshCw, ShieldCheck, Snowflake, Users, Wrench } from "lucide-react";
 import { api } from "../lib/api";
+import { LoadingScreen, LoadingText } from "../components/Loading";
 
 type OwnerRow = {
   businessId: string;
@@ -16,7 +17,7 @@ type OwnerRow = {
   createdAt: string;
 };
 
-const money = (value: number) => `$${Number(value || 0).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+const money = (value: number) => new Intl.NumberFormat("en-IN", { style: "currency", currency: "INR", maximumFractionDigits: 2 }).format(Number(value || 0));
 
 export default function Developer() {
   const [view, setView] = useState<"loading" | "login" | "panel">("loading");
@@ -25,6 +26,7 @@ export default function Developer() {
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [busy, setBusy] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
   const [showCreate, setShowCreate] = useState(false);
 
   const loadOwners = async () => {
@@ -88,7 +90,7 @@ export default function Developer() {
     setOwners([]); setEmail(""); setView("login");
   };
 
-  if (view === "loading") return <div className="dashboard-loading">Loading developer workspace…</div>;
+  if (view === "loading") return <LoadingScreen label="Loading developer workspace" />;
 
   if (view === "login") return <main className="developer-login-page">
     <form className="developer-login-card" onSubmit={signIn}>
@@ -99,7 +101,7 @@ export default function Developer() {
       <label className="developer-field">Email<input type="email" name="email" autoComplete="username" required /></label>
       <label className="developer-field">Password<input type="password" name="password" autoComplete="current-password" required /></label>
       {error && <div className="developer-error" role="alert">{error}</div>}
-      <button className="developer-button" disabled={busy}>{busy ? "Signing in…" : "Sign in"}</button>
+      <button className="developer-button" disabled={busy}>{busy ? <LoadingText label="Signing in…" /> : "Sign in"}</button>
       <div className="developer-private"><ShieldCheck size={14} /> Authorized developer access only</div>
     </form>
   </main>;
@@ -112,7 +114,7 @@ export default function Developer() {
     <section className="developer-content">
       <div className="developer-heading">
         <div><span className="developer-eyebrow">PLATFORM OVERVIEW</span><h1>Business owners</h1><p>Manage owner accounts and see activity across all workspaces.</p></div>
-        <div className="developer-actions"><button className="developer-secondary" onClick={() => loadOwners().catch(e => setError(e.message))}><RefreshCw size={15} /> Refresh</button><button className="developer-button developer-add" onClick={() => { setError(""); setShowCreate(true); }}><Plus size={16} /> Add owner</button></div>
+        <div className="developer-actions"><button className="developer-secondary" disabled={refreshing} onClick={async () => { setRefreshing(true); try { await loadOwners(); } catch (e) { setError(e instanceof Error ? e.message : "Could not refresh owners."); } finally { setRefreshing(false); } }}>{refreshing ? <LoadingText label="Refreshing…" /> : <><RefreshCw size={15} /> Refresh</>}</button><button className="developer-button developer-add" onClick={() => { setError(""); setShowCreate(true); }}><Plus size={16} /> Add owner</button></div>
       </div>
 
       {notice && <div className="developer-notice"><Check size={16} /> {notice}<button onClick={() => setNotice("")} aria-label="Dismiss">×</button></div>}
@@ -142,7 +144,7 @@ export default function Developer() {
       <label className="developer-field">Owner full name<input name="name" required minLength={2} placeholder="Full name" /></label>
       <label className="developer-field">Owner email<input name="email" type="email" required placeholder="owner@example.com" /></label>
       <label className="developer-field">Temporary password<input name="password" type="password" required minLength={8} placeholder="At least 8 characters" /></label>
-      <button className="developer-button developer-modal-submit" disabled={busy}>{busy ? "Creating…" : "Create owner account"}</button>
+      <button className="developer-button developer-modal-submit" disabled={busy}>{busy ? <LoadingText label="Creating owner…" /> : "Create owner account"}</button>
     </form></div>}
   </main>;
 }

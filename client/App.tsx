@@ -7,6 +7,12 @@ import Login from "./pages/Login";
 import NotFound from "./pages/NotFound";
 import Developer from "./pages/Developer";
 
+if (import.meta.env.PROD && "serviceWorker" in navigator) {
+  window.addEventListener("load", () => {
+    navigator.serviceWorker.register("/sw.js").catch(() => undefined);
+  });
+}
+
 const App = () => (
   <BrowserRouter>
     <Routes>

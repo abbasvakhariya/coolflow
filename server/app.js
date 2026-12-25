@@ -99,7 +99,7 @@ const publicOrder = order => ({
   id: String(order._id), customerId: String(order.customerId), customer: order.customer, service: order.service,
   address: order.address, date: order.date, time: order.time, amount: order.amount, status: order.status,
   worker: order.worker || "", workerId: order.workerId ? String(order.workerId) : "",
-  createdBy: String(order.createdBy), photo: order.photo || "", completedAt: order.completedOn || "",
+  createdBy: String(order.createdBy), completedAt: order.completedOn || "",
 });
 const validEmail = value => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(String(value || ""));
 const passwordHash = async password => {
@@ -280,7 +280,7 @@ app.post("/api/customers", authenticate, ownerOnly, asyncRoute(async (req, res) 
 app.get("/api/orders", authenticate, asyncRoute(async (req, res) => {
   const filter = { businessId: req.user.businessId };
   if (req.user.role === "Worker") filter.$or = [{ status: "Open" }, { workerId: req.user._id }];
-  const orders = await Order.find(filter).sort({ createdAt: -1 }).lean();
+  const orders = await Order.find(filter).select("-photo").sort({ createdAt: -1 }).lean();
   res.json({ orders: orders.map(publicOrder) });
 }));
 app.post("/api/orders", authenticate, ownerOnly, asyncRoute(async (req, res) => {
@@ -314,9 +314,15 @@ app.post("/api/orders/:id/complete", authenticate, asyncRoute(async (req, res) =
     { _id: req.params.id, businessId: req.user.businessId, workerId: req.user._id, status: "In progress" },
     { $set: { status: "Completed", photo, completedAt: new Date(), completedOn } },
     { new: true },
-  );
+  ).select("-photo");
   if (!order) return res.status(409).json({ error: "This job is not assigned to you or is already complete." });
   res.json({ order: publicOrder(order) });
+}));
+
+app.get("/api/orders/:id/photo", authenticate, asyncRoute(async (req, res) => {
+  const order = await Order.findOne({ _id: req.params.id, businessId: req.user.businessId }).select("photo status workerId").lean();
+  if (!order || (req.user.role === "Worker" && order.status !== "Open" && String(order.workerId) !== String(req.user._id))) return res.status(404).json({ error: "That record could not be found." });
+  res.json({ photo: order.photo || "" });
 }));
 
 app.get("/api/summary", authenticate, asyncRoute(async (req, res) => {

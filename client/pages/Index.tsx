@@ -37,11 +37,13 @@ export default function Index() {
   const [search, setSearch] = useState("");
   const [notice, setNotice] = useState("");
   const [photo, setPhoto] = useState("");
+  const [dataReady, setDataReady] = useState(false);
   useEffect(() => {
     let active = true;
     api<{ user: Session }>("/api/auth/me").then(async ({ user }) => {
       if (!active) return;
       setSession(user);
+      setLoading(false);
       const tasks: Promise<any>[] = [api<{ orders: Order[] }>("/api/orders")];
       if (user.role === "Owner") tasks.push(api<{ workers: Omit<Worker, "color">[] }>("/api/workers"), api<{ customers: Customer[] }>("/api/customers"));
       const results = await Promise.all(tasks);
@@ -51,10 +53,20 @@ export default function Index() {
         setWorkers(results[1].workers.map((item: Worker, index: number) => ({ ...item, color: ["peach", "lavender", "mint"][index % 3] })));
         setCustomers(results[2].customers);
       }
+      setDataReady(true);
     }).catch(() => { if (active) navigateTo("/login", { replace: true }); }).finally(() => { if (active) setLoading(false); });
     return () => { active = false; };
   }, [navigateTo]);
   useEffect(() => { if (notice) { const timeout = window.setTimeout(() => setNotice(""), 4000); return () => window.clearTimeout(timeout); } }, [notice]);
+  useEffect(() => {
+    if (modal !== "photo" || !selectedOrder || selectedOrder.status !== "Completed") return;
+    let active = true;
+    const orderId = selectedOrder.id;
+    api<{ photo: string }>(`/api/orders/${orderId}/photo`)
+      .then(({ photo: loaded }) => { if (active) setSelectedOrder(current => current?.id === orderId ? { ...current, photo: loaded } : current); })
+      .catch(() => undefined);
+    return () => { active = false; };
+  }, [modal, selectedOrder?.id]);
 
   const isOwner = role === "Owner";
   const canViewOrder = (order: Order) => isOwner || order.status === "Open" || order.workerId === session?.id;
@@ -139,7 +151,7 @@ export default function Index() {
     <main className="main-area">
       <header className="topbar"><div className="breadcrumb">Workspace <span>/</span> <strong>{section}</strong></div><div className="top-actions"><span className="demo-label"><i /> Live workspace</span><IconButton label="Notifications" onClick={() => setNotice("You're all caught up. No new notifications.")}><Bell size={19} /></IconButton><Avatar name={worker} color="peach" small /><button className="sign-out-button" onClick={signOut}><LogOut size={15} /><span>Sign out</span></button></div></header>
       <div className="content">
-        <div className="page-heading"><div><div className="eyebrow"><span /> {new Date().toLocaleDateString("en-US", { weekday: "long", month: "long", day: "numeric", year: "numeric" })}</div><h1>{title}<span className="heading-spark">✳</span></h1><p>{subtitle}</p></div><div className="heading-actions">{isOwner && <button className="button button-primary" onClick={() => { if (section === "Workers") setModal("worker"); else if (section === "Customers") setModal("customer"); else if (!customers.length) { setSection("Customers"); setNotice("Add a customer before creating an order."); } else setModal("order"); }}><Plus size={17} /> {section === "Workers" ? "Add worker" : section === "Customers" ? "Add customer" : "Create order"}</button>}</div></div>
+        <div className="page-heading"><div><div className="eyebrow"><span /> {new Date().toLocaleDateString("en-US", { weekday: "long", month: "long", day: "numeric", year: "numeric" })}</div><h1>{title}<span className="heading-spark">✳</span></h1><p>{subtitle}</p></div><div className="heading-actions">{isOwner && <button className="button button-primary" disabled={!dataReady} onClick={() => { if (section === "Workers") setModal("worker"); else if (section === "Customers") setModal("customer"); else if (!customers.length) { setSection("Customers"); setNotice("Add a customer before creating an order."); } else setModal("order"); }}><Plus size={17} /> {section === "Workers" ? "Add worker" : section === "Customers" ? "Add customer" : "Create order"}</button>}</div></div>
         {section === "Overview" && <>
           <div className="welcome-banner"><div className="banner-copy"><div className="banner-kicker"><Sparkles size={14} /> YOUR BUSINESS, IN SYNC</div><h2>{isOwner ? <>A cooler way to<br />manage your day.</> : <>Good work starts<br />right here.</>}</h2><p>{isOwner ? "From first request to the finishing touch, keep everything flowing." : "Find your next job and keep your work moving."}</p><button onClick={() => navigate("Orders")}>Explore orders <ArrowRight size={15} /></button></div><div className="banner-art" aria-hidden="true"><div className="orbit orbit-one" /><div className="orbit orbit-two" /><div className="orbit orbit-three" /><div className="air-card"><div className="air-top"><span>COOLFLOW</span><Snowflake size={15} /></div><div className="air-display">22<span>°</span><small>c</small></div><div className="air-lines"><i /><i /><i /></div></div><span className="art-spark spark-one">✳</span><span className="art-spark spark-two">✧</span><span className="art-spark spark-three">✦</span></div><div className="banner-index">01 / 03</div></div>
           <div className="section-title stats-heading"><div><h2>At a glance</h2><p>A quick look at your business today.</p></div><span className="updated"><span /> Live overview</span></div>

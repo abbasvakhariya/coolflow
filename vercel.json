@@ -3,6 +3,12 @@
   "installCommand": "pnpm install --frozen-lockfile",
   "outputDirectory": "dist",
   "framework": "vite",
+  "crons": [
+    {
+      "path": "/api/cron/delete-expired-order-photos",
+      "schedule": "17 0 * * *"
+    }
+  ],
   "rewrites": [
     {
       "source": "/api/(.*)",

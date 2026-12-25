@@ -2,8 +2,10 @@ import "dotenv/config";
 import crypto from "node:crypto";
 import express from "express";
 import mongoose from "mongoose";
+import { brotliCompressSync, constants as zlibConstants } from "node:zlib";
 import * as webpush from "web-push";
 import { Business, Customer, Order, PushSubscription, User } from "./models.js";
+import { invalidateBusinessCache, readVersionedCache, writeVersionedCache } from "./cache.js";
 
 const app = express();
 const COOKIE_NAME = "coolflow_session";
@@ -63,6 +65,49 @@ app.disable("x-powered-by");
 // Two compressed photos (each at most 500 KB) are sent as base64 data URLs.
 app.use(express.json({ limit: "2mb" }));
 
+// Brotli-compress JSON API responses for clients that advertise support.
+app.use("/api", (req, res, next) => {
+  if (!String(req.headers["accept-encoding"] || "").includes("br")) return next();
+  const send = res.end;
+  res.end = function (chunk, encoding, callback) {
+    const type = String(res.getHeader("content-type") || "");
+    if (chunk && type.includes("application/json") && !res.getHeader("content-encoding") && res.statusCode !== 204) {
+      const body = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, typeof encoding === "string" ? encoding : undefined);
+      const compressed = brotliCompressSync(body, { params: { [zlibConstants.BROTLI_PARAM_QUALITY]: 4 } });
+      res.setHeader("Content-Encoding", "br");
+      res.vary("Accept-Encoding");
+      res.setHeader("Content-Length", compressed.length);
+      return send.call(this, compressed, callback);
+    }
+    return send.call(this, chunk, encoding, callback);
+  };
+  next();
+});
+
+// Invalidate versioned Redis entries after a successful write. Redis is optional;
+// requests continue normally if it is not configured or temporarily unavailable.
+app.use("/api", (req, res, next) => {
+  res.on("finish", () => {
+    if (req.method !== "GET" && res.statusCode < 400 && req.user?.businessId) {
+      void invalidateBusinessCache(String(req.user.businessId));
+    }
+  });
+  next();
+});
+
+const cacheRead = (seconds = 30) => async (req, res, next) => {
+  const businessId = String(req.user.businessId);
+  const key = `${req.method}:${req.originalUrl}:${req.user.role}:${req.user._id}`;
+  const cached = await readVersionedCache(businessId, key);
+  if (cached) return res.json(cached);
+  const sendJson = res.json.bind(res);
+  res.json = payload => {
+    if (res.statusCode === 200) void writeVersionedCache(businessId, key, payload, seconds);
+    return sendJson(payload);
+  };
+  next();
+};
+
 // Vercel's rewrite sends API requests to this single function and forwards their path here.
 app.use((req, _res, next) => {
   const forwardedPath = req.query.__path;
@@ -79,6 +124,24 @@ async function connectDatabase() {
     maxPoolSize: isProduction ? 10 : 5,
   }).catch(error => { connectionPromise = undefined; throw error; });
   await connectionPromise;
+}
+
+export async function deleteExpiredOrderPhotos() {
+  await connectDatabase();
+  const cutoff = new Date(Date.now() - 15 * 24 * 60 * 60 * 1000);
+  const result = await Order.updateMany(
+    {
+      status: "Completed",
+      completedAt: { $lte: cutoff },
+      $or: [
+        { beforePhoto: { $exists: true, $ne: "" } },
+        { afterPhoto: { $exists: true, $ne: "" } },
+        { photo: { $exists: true, $ne: "" } },
+      ],
+    },
+    { $unset: { beforePhoto: 1, afterPhoto: 1, photo: 1 } },
+  );
+  return result.modifiedCount || 0;
 }
 
 app.use("/api", async (req, res, next) => {
@@ -145,21 +208,78 @@ async function authenticateDeveloper(req, res, next) {
   next();
 }
 const publicUser = user => ({ id: String(user._id), name: user.name, email: user.email, role: user.role, title: user.title || "" });
-const publicOrder = (order, user) => ({
-  id: String(order._id), customerId: String(order.customerId), customer: order.customer, service: order.service,
+const publicOrder = (order, user, includePhotos = false) => ({
+  id: String(order._id), orderNumber: order.orderNumber == null ? "" : String(order.orderNumber).padStart(2, "0"), customerId: String(order.customerId), customer: order.customer, service: order.service,
+  workItems: order.workItems || [],
   address: order.address, date: order.date, time: order.time, amount: order.amount, status: order.status,
   worker: order.worker || "", workerId: order.workerId ? String(order.workerId) : "",
   customerPhone: user?.role === "Owner" || (user?.role === "Worker" && String(order.workerId) === String(user._id)) ? order.customerPhone || "" : "",
-  createdBy: String(order.createdBy), beforePhoto: order.beforePhoto || "",
-  afterPhoto: order.afterPhoto || order.photo || "", photo: order.photo || "",
-  completedAt: order.completedOn || "",
+  createdBy: String(order.createdBy),
+  ...(includePhotos ? { beforePhoto: order.beforePhoto || "", afterPhoto: order.afterPhoto || order.photo || "", photo: order.photo || "" } : {}),
+  createdAt: order.createdAt || null, acceptedAt: order.acceptedAt || null,
+  completedAt: order.completedAt || null, completedOn: order.completedOn || "",
 });
+async function ensureOrderNumbers(businessId) {
+  const missing = await Order.find({ businessId, orderNumber: { $exists: false } }).sort({ createdAt: 1, _id: 1 }).select("_id").lean();
+  if (!missing.length) return;
+  const latest = await Order.findOne({ businessId, orderNumber: { $gt: 0 } }).sort({ orderNumber: -1 }).select("orderNumber").lean();
+  const firstNumber = (latest?.orderNumber || 0) + 1;
+  await Order.bulkWrite(missing.map((order, index) => ({
+    updateOne: {
+      filter: { _id: order._id, businessId, orderNumber: { $exists: false } },
+      update: { $set: { orderNumber: firstNumber + index } },
+    },
+  })));
+  await Business.updateOne({ _id: businessId }, { $max: { nextOrderNumber: firstNumber + missing.length } });
+}
+async function allocateOrderNumber(businessId) {
+  const initialized = await Business.findOneAndUpdate(
+    { _id: businessId, $or: [{ nextOrderNumber: { $exists: false } }, { nextOrderNumber: null }] },
+    { $set: { nextOrderNumber: 2 } },
+    { new: false, upsert: false },
+  ).select("nextOrderNumber");
+  if (initialized) return 1;
+  const allocated = await Business.findOneAndUpdate(
+    { _id: businessId, nextOrderNumber: { $gte: 1 } },
+    { $inc: { nextOrderNumber: 1 } },
+    { new: false, upsert: false },
+  ).select("nextOrderNumber");
+  if (!allocated) throw Object.assign(new Error("The order number sequence could not be allocated."), { status: 503 });
+  return allocated.nextOrderNumber;
+}
 const validEmail = value => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(String(value || ""));
 const validPhone = value => {
   const phone = String(value || "").trim();
   const digits = phone.match(/\d/g) || [];
   return /^\+?[-().\s\d]{7,30}$/.test(phone) && digits.length >= 7 && digits.length <= 15;
 };
+const orderServiceLabels = {
+  "ac-service": "AC service",
+  "ac-repair": "AC repair",
+  "gas-charging": "Gas charging",
+  "new-fitting": "New fitting",
+  relocation: "Remove AC + install at another place",
+  "remove-ac": "Remove AC",
+  "copper-piping": "Copper piping",
+};
+const validWorkItems = value => Array.isArray(value) && value.length > 0 && value.length <= 30
+  && value.every(item => Object.hasOwn(orderServiceLabels, item?.service)
+    && Number.isInteger(Number(item?.quantity)) && Number(item.quantity) >= 1 && Number(item.quantity) <= 100
+    && Number.isFinite(Number(item?.unitPrice)) && Number(item.unitPrice) >= 0 && Number(item.unitPrice) <= 10000000);
+const normalizeWorkItems = value => {
+  const items = [];
+  for (const item of value) {
+    const service = item.service === "relocation" ? "Remove AC + new fitting at another place" : orderServiceLabels[item.service];
+    const quantity = Number(item.quantity);
+    const unitPrice = Number(item.unitPrice);
+    items.push({ service, quantity, unitPrice, lineTotal: quantity * unitPrice });
+  }
+  const service = items.map(item => `${item.quantity} × ${item.service}`).join("; ");
+  const amount = items.reduce((sum, item) => sum + item.lineTotal, 0);
+  return { items, service, amount };
+};
+const normalizePhone = value => String(value || "").replace(/\D/g, "");
+const normalizeAddress = value => String(value || "").trim().toLowerCase().replace(/\s+/g, " ");
 const passwordHash = async password => {
   const salt = crypto.randomBytes(16).toString("hex");
   const hash = await new Promise((resolve, reject) => crypto.scrypt(password, salt, 64, (error, key) => error ? reject(error) : resolve(key.toString("hex"))));
@@ -257,27 +377,9 @@ app.post("/api/developer/owners", authenticateDeveloper, asyncRoute(async (req, 
   }
 }));
 
-app.post("/api/auth/register-owner", asyncRoute(async (req, res) => {
-  const name = String(req.body.name || "").trim();
-  const businessName = String(req.body.businessName || "").trim();
-  const email = String(req.body.email || "").trim().toLowerCase();
-  const password = String(req.body.password || "");
-  if (name.length < 2 || businessName.length < 2 || !validEmail(email) || password.length < 8) {
-    return res.status(400).json({ error: "Enter your name, business name, valid email, and a password of at least 8 characters." });
-  }
-  const business = await Business.create({ name: businessName, ownerId: new mongoose.Types.ObjectId() });
-  try {
-    const user = await User.create({ businessId: business._id, role: "Owner", name, email, title: "Business owner", passwordHash: await passwordHash(password) });
-    business.ownerId = user._id;
-    await business.save();
-    setSession(res, user);
-    res.status(201).json({ user: publicUser(user) });
-  } catch (error) {
-    await Business.deleteOne({ _id: business._id });
-    if (error?.code === 11000) return res.status(409).json({ error: "An account already uses this email." });
-    throw error;
-  }
-}));
+app.post("/api/auth/register-owner", (_req, res) => {
+  res.status(403).json({ error: "New owner accounts are created in the developer panel." });
+});
 
 app.post("/api/auth/login", asyncRoute(async (req, res) => {
   const email = String(req.body.email || "").trim().toLowerCase();
@@ -293,6 +395,68 @@ app.post("/api/auth/login", asyncRoute(async (req, res) => {
 }));
 app.post("/api/auth/logout", (_req, res) => { clearSession(res); res.json({ ok: true }); });
 app.get("/api/auth/me", authenticate, (req, res) => res.json({ user: publicUser(req.user) }));
+
+app.get("/api/business/profile", authenticate, ownerOnly, cacheRead(60), asyncRoute(async (req, res) => {
+  const business = await Business.findById(req.user.businessId).select("name phone address gstin invoiceTheme invoiceLogo bankDetails paymentQr termsAndConditions digitalSignature whatsappMessage reminderMessage").lean();
+  if (!business) return res.status(404).json({ error: "Business profile not found." });
+  res.json({ profile: { name: business.name, phone: business.phone || "", address: business.address || "", gstin: business.gstin || "", invoiceTheme: business.invoiceTheme || "ocean", invoiceLogo: business.invoiceLogo || "", bankDetails: business.bankDetails || "GPay Number - 93139 60763", paymentQr: business.paymentQr || "", termsAndConditions: business.termsAndConditions || "1. Advance - 50% Payment & Remaining Payment After Work Completion\n2. Including nitrogen charging in piping", digitalSignature: business.digitalSignature || "", whatsappMessage: business.whatsappMessage ?? "Hello {customer}, please find the service {documentType} for Order #{orderId}. Total: {amount}. Thank you.", reminderMessage: business.reminderMessage ?? "Hello {customer}, this is {company}. Your AC service is due. Reply to this message to book a convenient time." } });
+}));
+app.put("/api/business/profile", authenticate, ownerOnly, asyncRoute(async (req, res) => {
+  const name = String(req.body.name || "").trim();
+  const phone = String(req.body.phone || "").trim();
+  const address = String(req.body.address || "").trim();
+  const gstin = String(req.body.gstin || "").trim();
+  const invoiceTheme = String(req.body.invoiceTheme || "ocean");
+  const invoiceLogo = String(req.body.invoiceLogo || "");
+  const bankDetails = String(req.body.bankDetails || "").trim();
+  const paymentQr = String(req.body.paymentQr || "");
+  const termsAndConditions = String(req.body.termsAndConditions || "").trim();
+  const digitalSignature = String(req.body.digitalSignature || "");
+  const whatsappMessage = String(req.body.whatsappMessage || "").trim();
+  const reminderMessage = String(req.body.reminderMessage || "").trim();
+  if (name.length < 2 || !validPhone(phone) || address.length < 4) {
+    return res.status(400).json({ error: "Enter a business name, valid phone number, and business address for the bill." });
+  }
+  if (!["ocean", "emerald", "sunset", "royal", "slate"].includes(invoiceTheme)) return res.status(400).json({ error: "Choose one of the available PDF themes." });
+  if (invoiceLogo && (!/^data:image\/(?:png|jpeg|webp);base64,[a-z\d+/]+=*$/i.test(invoiceLogo) || invoiceLogo.length > 600000)) return res.status(400).json({ error: "Choose a PNG, JPG, or WebP logo under 450 KB." });
+  if (paymentQr && (!/^data:image\/(?:png|jpeg|webp);base64,[a-z\d+/]+=*$/i.test(paymentQr) || paymentQr.length > 600000)) return res.status(400).json({ error: "Choose a PNG, JPG, or WebP payment QR image under 450 KB." });
+  if (digitalSignature && (!/^data:image\/(?:png|jpeg|webp);base64,[a-z\d+/]+=*$/i.test(digitalSignature) || digitalSignature.length > 600000)) return res.status(400).json({ error: "Choose a PNG, JPG, or WebP signature image under 450 KB." });
+  if (gstin.length > 30 || bankDetails.length > 1200 || termsAndConditions.length > 3000) return res.status(400).json({ error: "GSTIN, payment details, or document terms exceed their character limit." });
+  if (whatsappMessage.length > 1000) return res.status(400).json({ error: "The WhatsApp message must be 1,000 characters or fewer." });
+  if (reminderMessage.length > 1000) return res.status(400).json({ error: "The reminder message must be 1,000 characters or fewer." });
+  const business = await Business.findOneAndUpdate(
+    { _id: req.user.businessId },
+    { $set: { name, phone, address, gstin, invoiceTheme, invoiceLogo, bankDetails, paymentQr, termsAndConditions, digitalSignature, whatsappMessage, reminderMessage } },
+    { new: true, runValidators: true },
+  );
+  if (!business) return res.status(404).json({ error: "Business profile not found." });
+  res.json({ profile: { name: business.name, phone: business.phone || "", address: business.address || "", gstin: business.gstin || "", invoiceTheme: business.invoiceTheme || "ocean", invoiceLogo: business.invoiceLogo || "", bankDetails: business.bankDetails || "GPay Number - 93139 60763", paymentQr: business.paymentQr || "", termsAndConditions: business.termsAndConditions || "1. Advance - 50% Payment & Remaining Payment After Work Completion\n2. Including nitrogen charging in piping", digitalSignature: business.digitalSignature || "", whatsappMessage: business.whatsappMessage || "", reminderMessage: business.reminderMessage || "" } });
+}));
+
+app.post("/api/business/document-number", authenticate, ownerOnly, asyncRoute(async (req, res) => {
+  const type = String(req.body.type || "");
+  if (type !== "invoice" && type !== "quotation") return res.status(400).json({ error: "Choose an invoice or quotation number." });
+  const field = type === "invoice" ? "nextInvoiceNumber" : "nextQuotationNumber";
+  const filter = { _id: req.user.businessId };
+  const initialized = await Business.findOneAndUpdate(
+    { ...filter, $or: [{ [field]: { $exists: false } }, { [field]: null }] },
+    { $set: { [field]: 2 } },
+    { new: false, upsert: false },
+  ).select(field);
+  let number;
+  if (initialized) {
+    number = 1;
+  } else {
+    const allocated = await Business.findOneAndUpdate(
+      { ...filter, [field]: { $gte: 1 } },
+      { $inc: { [field]: 1 } },
+      { new: false, upsert: false },
+    ).select(field);
+    if (!allocated) return res.status(404).json({ error: "Business profile or document sequence was not found." });
+    number = allocated[field];
+  }
+  res.json({ number: String(number).padStart(2, "0") });
+}));
 
 app.get("/api/push/config", authenticate, asyncRoute(async (req, res) => {
   if (!['Worker', 'Owner'].includes(req.user.role)) return res.status(403).json({ error: "This account cannot enable order notifications." });
@@ -332,7 +496,7 @@ app.delete("/api/push/subscribe", authenticate, asyncRoute(async (req, res) => {
   res.json({ ok: true });
 }));
 
-app.get("/api/workers", authenticate, ownerOnly, asyncRoute(async (req, res) => {
+app.get("/api/workers", authenticate, ownerOnly, cacheRead(30), asyncRoute(async (req, res) => {
   const workers = await User.find({ businessId: req.user.businessId, role: "Worker", active: true }).select("name email role title phone").sort({ name: 1 });
   res.json({ workers: workers.map(user => ({ id: String(user._id), name: user.name, email: user.email, role: user.title || "AC technician", phone: user.phone || "" })) });
 }));
@@ -381,11 +545,11 @@ app.delete("/api/workers/:id", authenticate, ownerOnly, asyncRoute(async (req, r
   const worker = await User.findOneAndDelete({ _id: req.params.id, businessId: req.user.businessId, role: "Worker" });
   if (!worker) return res.status(404).json({ error: "Worker not found." });
   await PushSubscription.deleteMany({ userId: worker._id });
-  await Order.updateMany({ businessId: req.user.businessId, workerId: worker._id, status: "In progress" }, { $set: { status: "Open", workerId: null, worker: "" } });
+  await Order.updateMany({ businessId: req.user.businessId, workerId: worker._id, status: "In progress" }, { $set: { status: "Open", workerId: null, worker: "", acceptedAt: null } });
   res.json({ ok: true });
 }));
 
-app.get("/api/customers", authenticate, ownerOnly, asyncRoute(async (req, res) => {
+app.get("/api/customers", authenticate, ownerOnly, cacheRead(30), asyncRoute(async (req, res) => {
   const customers = await Customer.find({ businessId: req.user.businessId }).sort({ name: 1 }).lean();
   const lastServices = await Order.aggregate([
     { $match: { businessId: req.user.businessId, status: "Completed" } },
@@ -432,23 +596,73 @@ app.delete("/api/customers/:id", authenticate, ownerOnly, asyncRoute(async (req,
   res.json({ ok: true });
 }));
 
-app.get("/api/orders", authenticate, asyncRoute(async (req, res) => {
+app.get("/api/orders", authenticate, cacheRead(20), asyncRoute(async (req, res) => {
   const filter = { businessId: req.user.businessId };
   if (req.user.role === "Worker") filter.$or = [{ status: "Open" }, { workerId: req.user._id }];
+  const requestedLimit = Number(req.query.limit);
+  if (Number.isInteger(requestedLimit) && requestedLimit > 0) {
+    const limit = Math.min(requestedLimit, 100);
+    if (typeof req.query.cursor === "string") {
+      try {
+        const [createdAt, id] = Buffer.from(req.query.cursor, "base64url").toString().split("|");
+        if (!createdAt || !mongoose.isValidObjectId(id) || Number.isNaN(Date.parse(createdAt))) return res.status(400).json({ error: "Invalid order page cursor." });
+        const before = { $or: [{ createdAt: { $lt: new Date(createdAt) } }, { createdAt: new Date(createdAt), _id: { $lt: id } }] };
+        filter.$and = [...(filter.$and || []), before];
+      } catch { return res.status(400).json({ error: "Invalid order page cursor." }); }
+    }
+    const page = await Order.find(filter).sort({ createdAt: -1, _id: -1 }).limit(limit + 1).lean();
+    const hasMore = page.length > limit;
+    const orders = page.slice(0, limit);
+    const last = orders.at(-1);
+    const nextCursor = hasMore && last ? Buffer.from(`${new Date(last.createdAt).toISOString()}|${last._id}`).toString("base64url") : null;
+    return res.json({ orders: orders.map(order => publicOrder(order, req.user)), pagination: { limit, hasMore, nextCursor } });
+  }
   const orders = await Order.find(filter).sort({ createdAt: -1 }).lean();
   res.json({ orders: orders.map(order => publicOrder(order, req.user)) });
 }));
+app.get("/api/orders/:id", authenticate, asyncRoute(async (req, res) => {
+  if (!mongoose.isValidObjectId(req.params.id)) return res.status(404).json({ error: "Order not found." });
+  const filter = { _id: req.params.id, businessId: req.user.businessId };
+  if (req.user.role === "Worker") filter.$or = [{ status: "Open" }, { workerId: req.user._id }];
+  const order = await Order.findOne(filter).lean();
+  if (!order) return res.status(404).json({ error: "Order not found." });
+  res.json({ order: publicOrder(order, req.user, true) });
+}));
 app.post("/api/orders", authenticate, ownerOnly, asyncRoute(async (req, res) => {
-  const customer = await Customer.findOne({ _id: req.body.customerId, businessId: req.user.businessId });
-  const service = String(req.body.service || "").trim();
+  const customerName = String(req.body.customerName || "").trim();
+  const customerPhone = String(req.body.customerPhone || "").trim();
+  const address = String(req.body.address || "").trim();
+  const requestedWorkItems = req.body.workItems;
+  const hasWorkItems = validWorkItems(requestedWorkItems);
+  const normalizedWork = hasWorkItems ? normalizeWorkItems(requestedWorkItems) : null;
+  const service = normalizedWork?.service || String(req.body.service || "").trim();
   const date = String(req.body.date || "");
   const time = String(req.body.time || "");
-  const amount = Number(req.body.amount);
-  if (!customer) return res.status(400).json({ error: "Choose a customer from your directory." });
-  if (service.length < 2 || !/^\d{4}-\d{2}-\d{2}$/.test(date) || !time || !Number.isFinite(amount) || amount < 0) return res.status(400).json({ error: "Check the service, date, time, and order amount." });
-  const order = await Order.create({ businessId: req.user.businessId, customerId: customer._id, customer: customer.name, customerPhone: customer.phone || "", service, address: customer.address, date, time, amount, createdBy: req.user._id });
+  const amount = normalizedWork?.amount ?? Number(req.body.amount);
+  if ((requestedWorkItems && !hasWorkItems) || service.length < 2 || service.length > 3000 || !/^\d{4}-\d{2}-\d{2}$/.test(date) || !/^\d{2}:\d{2}$/.test(time) || !Number.isFinite(amount) || amount < 0 || amount > 10000000) {
+    return res.status(400).json({ error: "Check the AC unit services, date, time, and order amount." });
+  }
+  let customer = req.body.customerId
+    ? await Customer.findOne({ _id: req.body.customerId, businessId: req.user.businessId })
+    : null;
+  if (!customer && customerName.length >= 2 && validPhone(customerPhone) && address.length >= 4) {
+    const candidates = await Customer.find({ businessId: req.user.businessId, phone: { $ne: "" } });
+    customer = candidates.find(item => normalizePhone(item.phone) === normalizePhone(customerPhone)
+      && normalizeAddress(item.address) === normalizeAddress(address)) || null;
+    if (customer) {
+      customer.name = customerName;
+      customer.phone = customerPhone;
+      await customer.save();
+    } else {
+      customer = await Customer.create({ businessId: req.user.businessId, name: customerName, phone: customerPhone, address });
+    }
+  }
+  if (!customer) return res.status(400).json({ error: "Enter valid customer name, phone, and address." });
+  await ensureOrderNumbers(req.user.businessId);
+  const orderNumber = await allocateOrderNumber(req.user.businessId);
+  const order = await Order.create({ businessId: req.user.businessId, orderNumber, customerId: customer._id, customer: customer.name, customerPhone: customer.phone || "", service, workItems: normalizedWork?.items || [], address: customer.address, date, time, amount, createdBy: req.user._id });
   await notifyWorkersOfOrder(order).catch(error => console.error("New order saved, but worker alerts could not be sent:", error?.message || error));
-  res.status(201).json({ order: publicOrder(order, req.user) });
+  res.status(201).json({ order: publicOrder(order, req.user), customer: { id: String(customer._id), name: customer.name, email: customer.email || "", phone: customer.phone || "", address: customer.address, lastService: "Not yet serviced" } });
 }));
 app.put("/api/orders/:id", authenticate, ownerOnly, asyncRoute(async (req, res) => {
   if (!mongoose.isValidObjectId(req.params.id)) return res.status(404).json({ error: "Order not found." });
@@ -463,11 +677,24 @@ app.put("/api/orders/:id", authenticate, ownerOnly, asyncRoute(async (req, res) 
   }
   const order = await Order.findOneAndUpdate(
     { _id: req.params.id, businessId: req.user.businessId },
-    { $set: { customerId: customer._id, customer: customer.name, customerPhone: customer.phone || "", address: customer.address, service, date, time, amount } },
+    { $set: { customerId: customer._id, customer: customer.name, customerPhone: customer.phone || "", address: customer.address, service, workItems: [], date, time, amount } },
     { new: true, runValidators: true },
   );
   if (!order) return res.status(404).json({ error: "Order not found." });
   if (order.status === "Open") await notifyWorkersOfOrder(order).catch(error => console.error("Order updated, but worker alerts could not be sent:", error?.message || error));
+  res.json({ order: publicOrder(order, req.user) });
+}));
+app.post("/api/orders/:id/assign", authenticate, ownerOnly, asyncRoute(async (req, res) => {
+  if (!mongoose.isValidObjectId(req.params.id)) return res.status(404).json({ error: "Order not found." });
+  if (!mongoose.isValidObjectId(req.body.workerId)) return res.status(400).json({ error: "Choose a worker to assign." });
+  const worker = await User.findOne({ _id: req.body.workerId, businessId: req.user.businessId, role: "Worker", active: true }).select("name").lean();
+  if (!worker) return res.status(400).json({ error: "Choose an active worker from your team." });
+  const order = await Order.findOneAndUpdate(
+    { _id: req.params.id, businessId: req.user.businessId, status: "Open", workerId: null },
+    { $set: { status: "In progress", workerId: worker._id, worker: worker.name, acceptedAt: new Date() } },
+    { new: true, runValidators: true },
+  );
+  if (!order) return res.status(409).json({ error: "This order has already been assigned or is no longer open." });
   res.json({ order: publicOrder(order, req.user) });
 }));
 app.delete("/api/orders/:id", authenticate, ownerOnly, asyncRoute(async (req, res) => {
@@ -480,7 +707,7 @@ app.post("/api/orders/:id/accept", authenticate, asyncRoute(async (req, res) => 
   if (req.user.role !== "Worker") return res.status(403).json({ error: "Only workers can accept orders." });
   const order = await Order.findOneAndUpdate(
     { _id: req.params.id, businessId: req.user.businessId, status: "Open", workerId: null },
-    { $set: { status: "In progress", workerId: req.user._id, worker: req.user.name } },
+    { $set: { status: "In progress", workerId: req.user._id, worker: req.user.name, acceptedAt: new Date() } },
     { new: true },
   );
   if (!order) return res.status(409).json({ error: "This order has already been accepted or is no longer available." });
@@ -509,15 +736,36 @@ app.post("/api/orders/:id/complete", authenticate, asyncRoute(async (req, res) =
   res.json({ order: publicOrder(order, req.user) });
 }));
 
-app.get("/api/summary", authenticate, asyncRoute(async (req, res) => {
+app.get("/api/summary", authenticate, cacheRead(30), asyncRoute(async (req, res) => {
   const today = /^\d{4}-\d{2}-\d{2}$/.test(String(req.query.today || "")) ? String(req.query.today) : new Date().toISOString().slice(0, 10);
   const month = /^\d{4}-\d{2}$/.test(String(req.query.month || "")) ? String(req.query.month) : today.slice(0, 7);
   const match = { businessId: req.user.businessId, status: "Completed" };
   if (req.user.role === "Worker") match.workerId = req.user._id;
-  const orders = await Order.find(match).select("amount completedOn").lean();
-  const daily = orders.filter(order => order.completedOn === today);
-  const monthly = orders.filter(order => String(order.completedOn || "").startsWith(month));
-  res.json({ daily: { completed: daily.length, earnings: daily.reduce((sum, order) => sum + order.amount, 0) }, monthly: { completed: monthly.length, earnings: monthly.reduce((sum, order) => sum + order.amount, 0) }, total: { completed: orders.length, earnings: orders.reduce((sum, order) => sum + order.amount, 0) } });
+  const [summary] = await Order.aggregate([
+    { $match: match },
+    { $group: {
+      _id: null,
+      totalCount: { $sum: 1 }, totalEarnings: { $sum: "$amount" },
+      dailyCount: { $sum: { $cond: [{ $eq: ["$completedOn", today] }, 1, 0] } },
+      dailyEarnings: { $sum: { $cond: [{ $eq: ["$completedOn", today] }, "$amount", 0] } },
+      monthlyCount: { $sum: { $cond: [{ $regexMatch: { input: { $ifNull: ["$completedOn", ""] }, regex: `^${month}` } }, 1, 0] } },
+      monthlyEarnings: { $sum: { $cond: [{ $regexMatch: { input: { $ifNull: ["$completedOn", ""] }, regex: `^${month}` } }, "$amount", 0] } },
+    } },
+  ]);
+  res.json({ daily: { completed: summary?.dailyCount || 0, earnings: summary?.dailyEarnings || 0 }, monthly: { completed: summary?.monthlyCount || 0, earnings: summary?.monthlyEarnings || 0 }, total: { completed: summary?.totalCount || 0, earnings: summary?.totalEarnings || 0 } });
+}));
+
+app.get("/api/cron/delete-expired-order-photos", asyncRoute(async (req, res) => {
+  const secret = process.env.CRON_SECRET;
+  if (!secret) return res.status(503).json({ error: "Photo cleanup is not configured." });
+  const authorization = req.headers.authorization || "";
+  const expected = Buffer.from(`Bearer ${secret}`);
+  const supplied = Buffer.from(authorization);
+  if (expected.length !== supplied.length || !crypto.timingSafeEqual(expected, supplied)) {
+    return res.status(401).json({ error: "Unauthorized." });
+  }
+  const deletedPhotos = await deleteExpiredOrderPhotos();
+  res.json({ deletedPhotos });
 }));
 
 app.post("/api/reminders", authenticate, ownerOnly, asyncRoute(async (req, res) => {

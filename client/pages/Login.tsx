@@ -2,24 +2,22 @@ import { useEffect, useState } from "react";
 import { ArrowRight, Eye, EyeOff, Snowflake, UserRound, UsersRound } from "lucide-react";
 import { useNavigate } from "react-router-dom";
 import { api } from "../lib/api";
-import { LoadingScreen, LoadingText } from "../components/Loading";
+import { LoadingText } from "../components/Loading";
 
 type Role = "Owner" | "Worker";
+type Session = { id: string; role: Role; name: string; email: string; title: string };
 
 export default function Login() {
   const navigate = useNavigate();
   const [role, setRole] = useState<Role>("Owner");
   const [showPassword, setShowPassword] = useState(false);
-  const [registering, setRegistering] = useState(false);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
-  const [checkingSession, setCheckingSession] = useState(true);
-
   useEffect(() => {
     let active = true;
-    api("/api/auth/me")
-      .then(() => { if (active) navigate("/dashboard", { replace: true }); })
-      .catch(() => { if (active) setCheckingSession(false); });
+    api<{ user: Session }>("/api/auth/me")
+      .then(({ user }) => { if (active) navigate("/dashboard", { replace: true, state: { user } }); })
+      .catch(() => undefined);
     return () => { active = false; };
   }, [navigate]);
 
@@ -28,21 +26,18 @@ export default function Login() {
     const form = new FormData(event.currentTarget);
     setError(""); setBusy(true);
     try {
-      // Ask from the sign-in button gesture; browsers require the user to allow once.
+      // Start the browser prompt from the sign-in gesture, but don't hold login open for it.
       if ("Notification" in window && "serviceWorker" in navigator && Notification.permission === "default") {
-        try { await Notification.requestPermission(); } catch { /* Sign-in must still work if permission is unavailable. */ }
+        void Notification.requestPermission().catch(() => undefined);
       }
-      const path = registering ? "/api/auth/register-owner" : "/api/auth/login";
-      const body = registering
-        ? { businessName: form.get("businessName"), name: form.get("name"), email: form.get("email"), password: form.get("password") }
-        : { role, email: form.get("email"), password: form.get("password") };
-      await api(path, { method: "POST", body: JSON.stringify(body) });
-      navigate("/dashboard", { replace: true });
+      const { user } = await api<{ user: { id: string; role: Role; name: string; email: string; title: string } }>("/api/auth/login", {
+        method: "POST",
+        body: JSON.stringify({ role, email: form.get("email"), password: form.get("password") }),
+      });
+      navigate("/dashboard", { replace: true, state: { user } });
     } catch (e) { setError(e instanceof Error ? e.message : "Could not sign in. Try again."); }
     finally { setBusy(false); }
   };
-
-  if (checkingSession) return <LoadingScreen label="Checking your session" />;
 
   return <main className="login-page">
     <section className="login-visual" aria-label="Coolflow service management">
@@ -55,19 +50,16 @@ export default function Login() {
     <section className="login-panel-wrap">
       <form className="login-card" onSubmit={signIn}>
         <div className="login-mobile-brand"><span className="brand-mark"><Snowflake size={21} /></span><span>cool<span className="brand-accent">flow</span></span></div>
-        <div className="login-heading"><span className="login-eyebrow">{registering ? "GET STARTED" : "WELCOME BACK"}</span><h2>{registering ? "Create your business account" : "Sign in to your workspace"}</h2><p>{registering ? "Set up your owner account to get started." : "Choose how you use Coolflow to continue."}</p></div>
-        {!registering && <div className="login-role-picker" role="group" aria-label="Choose account type">
+        <div className="login-heading"><span className="login-eyebrow">WELCOME BACK</span><h2>Sign in to your workspace</h2><p>Choose how you use Coolflow to continue.</p></div>
+        <div className="login-role-picker" role="group" aria-label="Choose account type">
           <button type="button" className={role === "Owner" ? "selected" : ""} onClick={() => setRole("Owner")} aria-pressed={role === "Owner"}><UserRound size={17} /><span><strong>Owner</strong><small>Manage your business</small></span></button>
           <button type="button" className={role === "Worker" ? "selected" : ""} onClick={() => setRole("Worker")} aria-pressed={role === "Worker"}><UsersRound size={17} /><span><strong>Worker</strong><small>View your assigned jobs</small></span></button>
-        </div>}
-        {registering && <label className="login-label">Business name<input name="businessName" autoComplete="organization" placeholder="e.g. Coolflow Services" required minLength={2} /></label>}
-        {registering && <label className="login-label">Your name<input name="name" autoComplete="name" placeholder="Full name" required minLength={2} /></label>}
-        <label className="login-label">Email address<input type="email" name="email" autoComplete="username" placeholder={registering ? "you@yourbusiness.com" : role === "Owner" ? "owner@yourbusiness.com" : "worker@yourbusiness.com"} required /></label>
-        <label className="login-label">Password<span className="login-password"><input type={showPassword ? "text" : "password"} name="password" autoComplete={registering ? "new-password" : "current-password"} placeholder={registering ? "At least 8 characters" : "Enter your password"} required minLength={registering ? 8 : 1} /><button type="button" aria-label={showPassword ? "Hide password" : "Show password"} onClick={() => setShowPassword(value => !value)}>{showPassword ? <EyeOff size={17} /> : <Eye size={17} />}</button></span></label>
+        </div>
+        <label className="login-label">Email address<input type="email" name="email" autoComplete="username" placeholder={role === "Owner" ? "owner@yourbusiness.com" : "worker@yourbusiness.com"} required /></label>
+        <label className="login-label">Password<span className="login-password"><input type={showPassword ? "text" : "password"} name="password" autoComplete="current-password" placeholder="Enter your password" required /><button type="button" aria-label={showPassword ? "Hide password" : "Show password"} onClick={() => setShowPassword(value => !value)}>{showPassword ? <EyeOff size={17} /> : <Eye size={17} />}</button></span></label>
         {error && <p className="login-error" role="alert">{error}</p>}
-        {!registering && <div className="login-options"><span className="login-text-button">Secure 7-day session</span></div>}
-        <button type="submit" className="login-submit" disabled={busy}>{busy ? <LoadingText label={registering ? "Creating account…" : "Signing in…"} /> : <>{registering ? "Create owner account" : `Sign in as ${role}`}<ArrowRight size={17} /></>}</button>
-        <button type="button" className="login-switch" disabled={busy} onClick={() => { setRegistering(value => !value); setError(""); }}>{registering ? "Already have an account? Sign in" : "New to Coolflow? Create an owner account"}</button>
+        <div className="login-options"><span className="login-text-button">Secure 7-day session</span></div>
+        <button type="submit" className="login-submit" disabled={busy}>{busy ? <LoadingText label="Signing in…" /> : <>Sign in as {role}<ArrowRight size={17} /></>}</button>
         <div className="login-security"><span>PRIVATE TEAM WORKSPACE</span><span>COOLFLOW © {new Date().getFullYear()}</span></div>
       </form>
     </section>

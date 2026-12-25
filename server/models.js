@@ -4,6 +4,20 @@ const { Schema } = mongoose;
 
 const businessSchema = new Schema({
   name: { type: String, required: true, trim: true, maxlength: 120 },
+  phone: { type: String, trim: true, maxlength: 30, default: "" },
+  address: { type: String, trim: true, maxlength: 300, default: "" },
+  gstin: { type: String, trim: true, maxlength: 30, default: "" },
+  invoiceTheme: { type: String, enum: ["ocean", "emerald", "sunset", "royal", "slate"], default: "ocean" },
+  invoiceLogo: { type: String, default: "", maxlength: 600000 },
+  bankDetails: { type: String, trim: true, maxlength: 1200, default: "" },
+  paymentQr: { type: String, default: "", maxlength: 600000 },
+  termsAndConditions: { type: String, trim: true, maxlength: 3000, default: "" },
+  digitalSignature: { type: String, default: "", maxlength: 600000 },
+  nextInvoiceNumber: { type: Number, min: 1, default: 1 },
+  nextQuotationNumber: { type: Number, min: 1, default: 1 },
+  nextOrderNumber: { type: Number, min: 1, default: 1 },
+  whatsappMessage: { type: String, trim: true, maxlength: 1000, default: "Hello {customer}, please find the service {documentType} for Order #{orderId}. Total: {amount}. Thank you." },
+  reminderMessage: { type: String, trim: true, maxlength: 1000, default: "Hello {customer}, this is {company}. Your AC service is due. Reply to this message to book a convenient time." },
   ownerId: { type: Schema.Types.ObjectId, ref: "User", required: true },
 }, { timestamps: true });
 
@@ -29,9 +43,11 @@ const customerSchema = new Schema({
 const orderSchema = new Schema({
   businessId: { type: Schema.Types.ObjectId, ref: "Business", required: true, index: true },
   customerId: { type: Schema.Types.ObjectId, ref: "Customer", required: true },
+  orderNumber: { type: Number, min: 1, index: true },
   customer: { type: String, required: true },
   customerPhone: { type: String, default: "" },
-  service: { type: String, required: true, trim: true, maxlength: 160 },
+  service: { type: String, required: true, trim: true, maxlength: 3000 },
+  workItems: { type: [{ unitNumber: { type: Number }, service: { type: String, required: true, trim: true, maxlength: 100 }, quantity: { type: Number, default: 1 }, unitPrice: { type: Number, default: 0 }, lineTotal: { type: Number, default: 0 } }], default: [] },
   address: { type: String, required: true, trim: true, maxlength: 300 },
   date: { type: String, required: true },
   time: { type: String, required: true },
@@ -39,6 +55,7 @@ const orderSchema = new Schema({
   status: { type: String, enum: ["Open", "In progress", "Completed"], default: "Open", index: true },
   workerId: { type: Schema.Types.ObjectId, ref: "User", default: null, index: true },
   worker: { type: String, default: "" },
+  acceptedAt: { type: Date, default: null },
   createdBy: { type: Schema.Types.ObjectId, ref: "User", required: true },
   beforePhoto: { type: String, default: "" },
   afterPhoto: { type: String, default: "" },
@@ -47,6 +64,9 @@ const orderSchema = new Schema({
   completedAt: { type: Date, default: null },
   completedOn: { type: String, default: "" },
 }, { timestamps: true });
+orderSchema.index({ businessId: 1, createdAt: -1, _id: -1 });
+orderSchema.index({ businessId: 1, status: 1, completedOn: 1 });
+orderSchema.index({ businessId: 1, orderNumber: 1 });
 
 const pushSubscriptionSchema = new Schema({
   businessId: { type: Schema.Types.ObjectId, ref: "Business", required: true, index: true },

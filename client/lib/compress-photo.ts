@@ -3,7 +3,7 @@ const MAX_EDGE = 1600;
 
 function canvasBlob(canvas: HTMLCanvasElement, quality: number): Promise<Blob> {
   return new Promise((resolve, reject) => {
-    canvas.toBlob(blob => blob ? resolve(blob) : reject(new Error("Could not prepare this photo. Try another image.")), "image/jpeg", quality);
+    canvas.toBlob(blob => blob ? resolve(blob) : reject(new Error("Could not prepare this photo. Try another image.")), "image/webp", quality);
   });
 }
 
@@ -35,7 +35,7 @@ export async function compressPhoto(file: File): Promise<string> {
           return await new Promise((resolve, reject) => {
             const reader = new FileReader();
             reader.onload = () => resolve(String(reader.result));
-            reader.onerror = () => reject(new Error("Could not read the compressed photo."));
+    reader.onerror = () => reject(new Error("Could not read the compressed photo."));
             reader.readAsDataURL(blob);
           });
         }

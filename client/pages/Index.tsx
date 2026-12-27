@@ -59,7 +59,6 @@ export default function Index() {
   const [customers, setCustomers] = useState<Customer[]>([]);
   const [businessProfile, setBusinessProfile] = useState<BusinessProfile>({ name: "", phone: "", address: "", gstin: "", invoiceTheme: "ocean", invoiceLogo: "", bankDetails: "GPay Number - 93139 60763", paymentQr: "", termsAndConditions: "1. Advance - 50% Payment & Remaining Payment After Work Completion\n2. Including nitrogen charging in piping", digitalSignature: "", whatsappMessage: "Hello {customer}, please find the service {documentType} for Order #{orderId}. Total: {amount}. Thank you.", reminderMessage: "Hello {customer}, this is {company}. Your AC service is due. Reply to this message to book a convenient time." });
   const [billData, setBillData] = useState<{ order: Order; company: BusinessProfile } | null>(null);
-  const role = session?.role || "Owner";
   const worker = session?.name || "";
   const [section, setSection] = useState<Section>("Overview");
   const [calendarDate, setCalendarDate] = useState(day());
@@ -174,7 +173,7 @@ export default function Index() {
     return () => { active = false; };
   }, [session?.id, session?.role]);
 
-  const isOwner = role === "Owner";
+  const isOwner = session?.role === "Owner";
   const canViewOrder = (order: Order) => isOwner || order.status === "Open" || order.workerId === session?.id;
   const visibleOrders = useMemo(() => orders.filter(o => canViewOrder(o) && `${o.customer} ${o.service} ${orderTag(o)} ${o.worker}`.toLowerCase().includes(debouncedSearch)), [orders, isOwner, session?.id, debouncedSearch]);
   const relevant = isOwner ? orders : orders.filter(o => o.workerId === session?.id);

@@ -61,6 +61,19 @@ async function notifyOwnerOrderAccepted(order) {
   });
 }
 
+async function notifyOwnerExtraWork(order, request) {
+  if (!pushReady()) return;
+  const business = await Business.findById(order.businessId).select("ownerId").lean();
+  if (!business?.ownerId) return;
+  const subscriptions = await PushSubscription.find({ businessId: order.businessId, userId: business.ownerId }).lean();
+  await sendPushToSubscriptions(subscriptions, {
+    title: "Extra work needs approval",
+    body: `${order.customer}: ${request.reason} · ${request.total.toLocaleString("en-IN")}`,
+    url: `/dashboard?order=${order._id}`,
+    tag: `coolflow-extra-work-${request._id}`,
+  });
+}
+
 app.disable("x-powered-by");
 // Two compressed photos (each at most 500 KB) are sent as base64 data URLs.
 app.use(express.json({ limit: "2mb" }));
@@ -210,11 +223,19 @@ async function authenticateDeveloper(req, res, next) {
 const publicUser = user => ({ id: String(user._id), name: user.name, email: user.email, role: user.role, title: user.title || "" });
 const publicOrder = (order, user, includePhotos = false) => ({
   id: String(order._id), orderNumber: order.orderNumber == null ? "" : String(order.orderNumber).padStart(2, "0"), customerId: String(order.customerId), customer: order.customer, service: order.service,
-  workItems: order.workItems || [],
+  workItems: user?.role === "Worker" && order.companyOrder ? [] : order.workItems || [],
   address: order.address, date: order.date, time: order.time, amount: order.amount, status: order.status,
   worker: order.worker || "", workerId: order.workerId ? String(order.workerId) : "",
   customerPhone: user?.role === "Owner" || (user?.role === "Worker" && String(order.workerId) === String(user._id)) ? order.customerPhone || "" : "",
   createdBy: String(order.createdBy),
+  ...(user?.role === "Owner" ? { companyOrder: Boolean(order.companyOrder), companyName: order.companyName || "", companyAmount: order.companyAmount || 0, commission: order.commission || 0 } : {}),
+  extraWorkRequests: (order.extraWorkRequests || []).map(request => ({
+    id: String(request._id), workerId: String(request.workerId), workerName: request.workerName,
+    reason: request.reason, items: request.items.map(item => ({ description: item.description, quantity: item.quantity, unitPrice: item.unitPrice })),
+    total: request.total, customerApprovalName: request.customerApprovalName, customerApprovedAt: request.customerApprovedAt,
+    status: request.status, createdAt: request.createdAt, reviewedAt: request.reviewedAt,
+    reviewedBy: request.reviewedBy ? String(request.reviewedBy) : "", reviewNote: request.reviewNote || "",
+  })),
   ...(includePhotos ? { beforePhoto: order.beforePhoto || "", afterPhoto: order.afterPhoto || order.photo || "", photo: order.photo || "" } : {}),
   createdAt: order.createdAt || null, acceptedAt: order.acceptedAt || null,
   completedAt: order.completedAt || null, completedOn: order.completedOn || "",
@@ -638,8 +659,12 @@ app.post("/api/orders", authenticate, ownerOnly, asyncRoute(async (req, res) => 
   const service = normalizedWork?.service || String(req.body.service || "").trim();
   const date = String(req.body.date || "");
   const time = String(req.body.time || "");
-  const amount = normalizedWork?.amount ?? Number(req.body.amount);
-  if ((requestedWorkItems && !hasWorkItems) || service.length < 2 || service.length > 3000 || !/^\d{4}-\d{2}-\d{2}$/.test(date) || !/^\d{2}:\d{2}$/.test(time) || !Number.isFinite(amount) || amount < 0 || amount > 10000000) {
+  const companyOrder = req.body.companyOrder === true;
+  const companyName = String(req.body.companyName || "").trim();
+  const companyAmount = Number(req.body.companyAmount);
+  const commission = Number(req.body.commission ?? 0);
+  const amount = companyOrder ? companyAmount + commission : normalizedWork?.amount ?? Number(req.body.amount);
+  if ((requestedWorkItems && !hasWorkItems) || service.length < 2 || service.length > 3000 || !/^\d{4}-\d{2}-\d{2}$/.test(date) || !/^\d{2}:\d{2}$/.test(time) || !Number.isFinite(amount) || amount < 0 || amount > 10000000 || (companyOrder && (!Number.isFinite(companyAmount) || companyAmount < 0 || !Number.isFinite(commission) || commission < 0 || companyName.length > 120))) {
     return res.status(400).json({ error: "Check the AC unit services, date, time, and order amount." });
   }
   let customer = req.body.customerId
@@ -660,7 +685,7 @@ app.post("/api/orders", authenticate, ownerOnly, asyncRoute(async (req, res) => 
   if (!customer) return res.status(400).json({ error: "Enter valid customer name, phone, and address." });
   await ensureOrderNumbers(req.user.businessId);
   const orderNumber = await allocateOrderNumber(req.user.businessId);
-  const order = await Order.create({ businessId: req.user.businessId, orderNumber, customerId: customer._id, customer: customer.name, customerPhone: customer.phone || "", service, workItems: normalizedWork?.items || [], address: customer.address, date, time, amount, createdBy: req.user._id });
+  const order = await Order.create({ businessId: req.user.businessId, orderNumber, customerId: customer._id, customer: customer.name, customerPhone: customer.phone || "", service, workItems: normalizedWork?.items || [], companyOrder, companyName: companyOrder ? companyName : "", companyAmount: companyOrder ? companyAmount : 0, commission: companyOrder ? commission : 0, address: customer.address, date, time, amount, createdBy: req.user._id });
   await notifyWorkersOfOrder(order).catch(error => console.error("New order saved, but worker alerts could not be sent:", error?.message || error));
   res.status(201).json({ order: publicOrder(order, req.user), customer: { id: String(customer._id), name: customer.name, email: customer.email || "", phone: customer.phone || "", address: customer.address, lastService: "Not yet serviced" } });
 }));
@@ -670,14 +695,18 @@ app.put("/api/orders/:id", authenticate, ownerOnly, asyncRoute(async (req, res) 
   const service = String(req.body.service || "").trim();
   const date = String(req.body.date || "");
   const time = String(req.body.time || "");
-  const amount = Number(req.body.amount);
+  const companyOrder = req.body.companyOrder === true;
+  const companyName = String(req.body.companyName || "").trim();
+  const companyAmount = Number(req.body.companyAmount);
+  const commission = Number(req.body.commission ?? 0);
+  const amount = companyOrder ? companyAmount + commission : Number(req.body.amount);
   if (!customer) return res.status(400).json({ error: "Choose a customer from your directory." });
-  if (service.length < 2 || !/^\d{4}-\d{2}-\d{2}$/.test(date) || !/^\d{2}:\d{2}$/.test(time) || !Number.isFinite(amount) || amount < 0) {
+  if (service.length < 2 || !/^\d{4}-\d{2}-\d{2}$/.test(date) || !/^\d{2}:\d{2}$/.test(time) || !Number.isFinite(amount) || amount < 0 || amount > 10000000 || (companyOrder && (!Number.isFinite(companyAmount) || companyAmount < 0 || !Number.isFinite(commission) || commission < 0 || companyName.length > 120))) {
     return res.status(400).json({ error: "Check the service, date, time, and order amount." });
   }
   const order = await Order.findOneAndUpdate(
     { _id: req.params.id, businessId: req.user.businessId },
-    { $set: { customerId: customer._id, customer: customer.name, customerPhone: customer.phone || "", address: customer.address, service, workItems: [], date, time, amount } },
+    { $set: { customerId: customer._id, customer: customer.name, customerPhone: customer.phone || "", address: customer.address, service, workItems: [], companyOrder, companyName: companyOrder ? companyName : "", companyAmount: companyOrder ? companyAmount : 0, commission: companyOrder ? commission : 0, date, time, amount } },
     { new: true, runValidators: true },
   );
   if (!order) return res.status(404).json({ error: "Order not found." });
@@ -719,6 +748,63 @@ app.post("/api/orders/:id/accept", authenticate, asyncRoute(async (req, res) => 
   await notifyOwnerOrderAccepted(order).catch(error => console.error("Order accepted, but owner alert could not be sent:", error?.message || error));
   res.json({ order: publicOrder(order, req.user) });
 }));
+app.post("/api/orders/:id/extra-work", authenticate, asyncRoute(async (req, res) => {
+  if (req.user.role !== "Worker") return res.status(403).json({ error: "Only the assigned worker can propose extra work." });
+  if (!mongoose.isValidObjectId(req.params.id)) return res.status(404).json({ error: "Order not found." });
+  const reason = String(req.body.reason || "").trim();
+  const customerApprovalName = String(req.body.customerApprovalName || "").trim();
+  const items = Array.isArray(req.body.items) ? req.body.items : [];
+  const customerConfirmed = req.body.customerConfirmed === true;
+  const validItems = items.length > 0 && items.length <= 10 && items.every(item => {
+    const description = String(item?.description || "").trim();
+    const quantity = Number(item?.quantity);
+    const unitPrice = Number(item?.unitPrice);
+    return description.length >= 2 && description.length <= 120 && Number.isInteger(quantity) && quantity >= 1 && quantity <= 100 && Number.isFinite(unitPrice) && unitPrice >= 0 && unitPrice <= 10000000;
+  });
+  const normalizedItems = validItems ? items.map(item => ({ description: String(item.description).trim(), quantity: Number(item.quantity), unitPrice: Number(item.unitPrice) })) : [];
+  const total = normalizedItems.reduce((sum, item) => sum + item.quantity * item.unitPrice, 0);
+  if (reason.length < 3 || reason.length > 500 || !customerConfirmed || customerApprovalName.length < 2 || customerApprovalName.length > 120 || !validItems || !Number.isFinite(total) || total <= 0 || total > 10000000) {
+    return res.status(400).json({ error: "Enter the extra work and price, then confirm the customer agreed to the total." });
+  }
+  const extraWork = {
+    workerId: req.user._id, workerName: req.user.name, reason, items: normalizedItems, total,
+    customerApprovalName, customerApprovedAt: new Date(), status: "pending", createdAt: new Date(),
+  };
+  const order = await Order.findOneAndUpdate(
+    { _id: req.params.id, businessId: req.user.businessId, workerId: req.user._id, status: "In progress" },
+    { $push: { extraWorkRequests: extraWork } },
+    { new: true, runValidators: true },
+  );
+  if (!order) return res.status(409).json({ error: "Only an active job assigned to you can have extra work proposed." });
+  const request = order.extraWorkRequests[order.extraWorkRequests.length - 1];
+  void notifyOwnerExtraWork(order, request).catch(error => console.error("Extra work saved, but owner alert could not be sent:", error?.message || error));
+  res.status(201).json({ order: publicOrder(order, req.user) });
+}));
+app.post("/api/orders/:id/extra-work/:requestId/review", authenticate, ownerOnly, asyncRoute(async (req, res) => {
+  if (!mongoose.isValidObjectId(req.params.id) || !mongoose.isValidObjectId(req.params.requestId)) return res.status(404).json({ error: "Extra work request not found." });
+  const approve = req.body.approve === true;
+  const reviewNote = String(req.body.reviewNote || "").trim().slice(0, 300);
+  const order = await Order.findOne({ _id: req.params.id, businessId: req.user.businessId, status: "In progress", extraWorkRequests: { $elemMatch: { _id: req.params.requestId, status: "pending" } } }).select("amount extraWorkRequests").lean();
+  const request = order?.extraWorkRequests.find(item => String(item._id) === req.params.requestId);
+  if (!request) return res.status(409).json({ error: "This request has already been reviewed or the job is no longer active." });
+  if (approve && order.amount + request.total > 10000000) return res.status(400).json({ error: "Approving this request would exceed the order amount limit." });
+  const update = {
+    $set: {
+      "extraWorkRequests.$.status": approve ? "approved" : "rejected",
+      "extraWorkRequests.$.reviewedAt": new Date(),
+      "extraWorkRequests.$.reviewedBy": req.user._id,
+      "extraWorkRequests.$.reviewNote": reviewNote,
+    },
+  };
+  if (approve) update.$inc = { amount: request.total };
+  const reviewedOrder = await Order.findOneAndUpdate(
+    { _id: req.params.id, businessId: req.user.businessId, status: "In progress", ...(approve ? { amount: { $lte: 10000000 - request.total } } : {}), extraWorkRequests: { $elemMatch: { _id: req.params.requestId, status: "pending" } } },
+    update,
+    { new: true, runValidators: true },
+  );
+  if (!reviewedOrder) return res.status(409).json({ error: "This request was already reviewed. Refresh the order and try again." });
+  res.json({ order: publicOrder(reviewedOrder, req.user) });
+}));
 app.post("/api/orders/:id/complete", authenticate, asyncRoute(async (req, res) => {
   if (req.user.role !== "Worker") return res.status(403).json({ error: "Only workers can complete orders." });
   const beforePhoto = String(req.body.beforePhoto || "");
@@ -727,8 +813,10 @@ app.post("/api/orders/:id/complete", authenticate, asyncRoute(async (req, res) =
   const validPhoto = photo => /^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/.test(photo) && photo.length <= 700000;
   if (!validPhoto(beforePhoto) || !validPhoto(afterPhoto)) return res.status(400).json({ error: "Add both before and after photos. Each photo must be under 500 KB." });
   if (!/^\d{4}-\d{2}-\d{2}$/.test(completedOn)) return res.status(400).json({ error: "A completion date is required." });
+  const pendingExtraWork = await Order.exists({ _id: req.params.id, businessId: req.user.businessId, workerId: req.user._id, status: "In progress", extraWorkRequests: { $elemMatch: { status: "pending" } } });
+  if (pendingExtraWork) return res.status(409).json({ error: "Wait for the owner to review extra work before completing this job." });
   const order = await Order.findOneAndUpdate(
-    { _id: req.params.id, businessId: req.user.businessId, workerId: req.user._id, status: "In progress" },
+    { _id: req.params.id, businessId: req.user.businessId, workerId: req.user._id, status: "In progress", extraWorkRequests: { $not: { $elemMatch: { status: "pending" } } } },
     { $set: { status: "Completed", beforePhoto, afterPhoto, photo: afterPhoto, completedAt: new Date(), completedOn } },
     { new: true },
   );

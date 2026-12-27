@@ -40,6 +40,27 @@ const customerSchema = new Schema({
   address: { type: String, required: true, trim: true, maxlength: 300 },
 }, { timestamps: true });
 
+const extraWorkItemSchema = new Schema({
+  description: { type: String, required: true, trim: true, maxlength: 120 },
+  quantity: { type: Number, required: true, min: 1, max: 100 },
+  unitPrice: { type: Number, required: true, min: 0, max: 10000000 },
+}, { _id: false });
+
+const extraWorkRequestSchema = new Schema({
+  workerId: { type: Schema.Types.ObjectId, ref: "User", required: true },
+  workerName: { type: String, required: true, trim: true, maxlength: 120 },
+  reason: { type: String, required: true, trim: true, maxlength: 500 },
+  items: { type: [extraWorkItemSchema], required: true },
+  total: { type: Number, required: true, min: 0, max: 10000000 },
+  customerApprovalName: { type: String, required: true, trim: true, maxlength: 120 },
+  customerApprovedAt: { type: Date, required: true },
+  status: { type: String, enum: ["pending", "approved", "rejected"], default: "pending", required: true },
+  createdAt: { type: Date, default: Date.now, required: true },
+  reviewedAt: { type: Date, default: null },
+  reviewedBy: { type: Schema.Types.ObjectId, ref: "User", default: null },
+  reviewNote: { type: String, trim: true, maxlength: 300, default: "" },
+});
+
 const orderSchema = new Schema({
   businessId: { type: Schema.Types.ObjectId, ref: "Business", required: true, index: true },
   customerId: { type: Schema.Types.ObjectId, ref: "Customer", required: true },
@@ -48,6 +69,11 @@ const orderSchema = new Schema({
   customerPhone: { type: String, default: "" },
   service: { type: String, required: true, trim: true, maxlength: 3000 },
   workItems: { type: [{ unitNumber: { type: Number }, service: { type: String, required: true, trim: true, maxlength: 100 }, quantity: { type: Number, default: 1 }, unitPrice: { type: Number, default: 0 }, lineTotal: { type: Number, default: 0 } }], default: [] },
+  companyOrder: { type: Boolean, default: false },
+  companyName: { type: String, trim: true, maxlength: 120, default: "" },
+  companyAmount: { type: Number, min: 0, max: 10000000, default: 0 },
+  commission: { type: Number, min: 0, max: 10000000, default: 0 },
+  extraWorkRequests: { type: [extraWorkRequestSchema], default: [] },
   address: { type: String, required: true, trim: true, maxlength: 300 },
   date: { type: String, required: true },
   time: { type: String, required: true },

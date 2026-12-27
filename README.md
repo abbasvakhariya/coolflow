@@ -35,6 +35,7 @@ Add Vercel's outbound IP access as required by your Atlas network configuration,
 
 - Owners create worker accounts, customer records, and orders.
 - Workers see open orders and jobs assigned to their account. A job can be accepted only once.
+- Workers can propose on-site extra work with item prices after the customer agrees. Owners approve or decline each request; approved charges update the order total and invoice, and a job cannot be completed while a request is waiting for review.
 - Workers can upload before and after JPG, PNG, or WebP photos up to 500 KB each. The browser resizes and converts them to WebP. Order-list refreshes omit photo data; the detail endpoint returns it when an order is opened.
 - Photos are automatically deleted 15 days after an order is completed. The order and its history remain. Local servers check daily; Vercel runs the cleanup daily.
 - Owner and worker dashboards show completed-job earnings by day, month, and all time.
@@ -46,6 +47,7 @@ Add Vercel's outbound IP access as required by your Atlas network configuration,
 - `GET /api/workers`, `POST /api/workers`
 - `GET /api/customers`, `POST /api/customers`, `POST /api/reminders`
 - `GET /api/orders`, `GET /api/orders/:id`, `POST /api/orders`, `POST /api/orders/:id/assign`, `POST /api/orders/:id/accept`, `POST /api/orders/:id/complete`
+- `POST /api/orders/:id/extra-work`, `POST /api/orders/:id/extra-work/:requestId/review`
   `GET /api/orders?limit=50` enables cursor pagination; pass the returned `pagination.nextCursor` as `cursor` to fetch the next page (maximum 100 per page).
 - `GET /api/summary`
 - `GET /api/cron/delete-expired-order-photos` (protected by `CRON_SECRET`)

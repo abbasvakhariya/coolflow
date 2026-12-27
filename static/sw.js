@@ -1,5 +1,5 @@
-const SHELL_CACHE = "coolflow-shell-v2";
-const ASSET_CACHE = "coolflow-assets-v1";
+const SHELL_CACHE = "coolflow-shell-v3";
+const ASSET_CACHE = "coolflow-assets-v2";
 
 self.addEventListener("push", event => {
   let data = {};
@@ -54,7 +54,10 @@ self.addEventListener("fetch", event => {
 
   if (request.mode === "navigate") {
     event.respondWith(fetch(request).then(response => {
-      if (response.ok) caches.open(SHELL_CACHE).then(cache => cache.put("/", response.clone()));
+      if (response.ok) {
+        const cachedResponse = response.clone();
+        event.waitUntil(caches.open(SHELL_CACHE).then(cache => cache.put("/", cachedResponse)).catch(() => undefined));
+      }
       return response;
     }).catch(async () => (await caches.match("/")) || Response.error()));
     return;
@@ -65,7 +68,10 @@ self.addEventListener("fetch", event => {
       const cached = await cache.match(request);
       if (cached) return cached;
       const response = await fetch(request);
-      if (response.ok) cache.put(request, response.clone());
+      if (response.ok) {
+        const cachedResponse = response.clone();
+        event.waitUntil(cache.put(request, cachedResponse).catch(() => undefined));
+      }
       return response;
     }));
   }

@@ -13,6 +13,10 @@ export type OrderDraft = {
   date: string;
   time: string;
   billToWhatsapp: boolean;
+  companyOrder: boolean;
+  companyName: string;
+  companyAmount: number;
+  commission: number;
 };
 
 const services = [
@@ -47,6 +51,10 @@ export default function BillOrderWizard({ customers, companyProfile, saving, onC
   const [date, setDate] = useState(localDay);
   const [time, setTime] = useState("09:00");
   const [billToWhatsapp, setBillToWhatsapp] = useState(false);
+  const [companyOrder, setCompanyOrder] = useState(false);
+  const [companyName, setCompanyName] = useState("");
+  const [companyAmount, setCompanyAmount] = useState("");
+  const [commission, setCommission] = useState("");
   const [error, setError] = useState("");
 
   const matchedCustomer = useMemo(() => {
@@ -57,6 +65,7 @@ export default function BillOrderWizard({ customers, companyProfile, saving, onC
       && normalizeAddress(customer.address) === normalizedAddress) || null;
   }, [customers, phone, address]);
   const total = items.reduce((sum, item) => sum + item.quantity * item.unitPrice, 0);
+  const orderTotal = companyOrder ? (Number(companyAmount) || 0) + (Number(commission) || 0) : total;
 
   const next = () => {
     if (name.trim().length < 2) return setError("Enter the client's name.");
@@ -70,7 +79,9 @@ export default function BillOrderWizard({ customers, companyProfile, saving, onC
       setError("Choose a service and enter its quantity and price.");
       return;
     }
-    if (!Number.isFinite(total) || total < 0 || total > 10000000) {
+    const baseAmount = companyOrder ? Number(companyAmount) : total;
+    const commissionAmount = companyOrder ? Number(commission || 0) : 0;
+    if (!Number.isFinite(baseAmount) || baseAmount < 0 || !Number.isFinite(commissionAmount) || commissionAmount < 0 || baseAmount + commissionAmount > 10000000) {
       setError("Check the total bill amount.");
       return;
     }
@@ -92,6 +103,10 @@ export default function BillOrderWizard({ customers, companyProfile, saving, onC
         date,
         time,
         billToWhatsapp,
+        companyOrder,
+        companyName: companyName.trim(),
+        companyAmount: companyOrder ? baseAmount : 0,
+        commission: companyOrder ? commissionAmount : 0,
       });
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "Could not create this order.");
@@ -122,7 +137,17 @@ export default function BillOrderWizard({ customers, companyProfile, saving, onC
         {items.length > 1 && <button type="button" className="bill-remove-line" onClick={() => setItems(current => current.filter((_, itemIndex) => itemIndex !== index))}>Remove</button>}
       </div>)}</div>
       <button type="button" className="bill-add-line" onClick={() => setItems(current => [...current, { service: "", quantity: 1, unitPrice: 0 }])}><Plus size={15} /> Add another service</button>
-      <div className="bill-total"><span>Total amount</span><strong>{money(total)}</strong></div>
+      <label className="company-order-toggle"><input type="checkbox" checked={companyOrder} onChange={event => {
+        const enabled = event.target.checked;
+        setCompanyOrder(enabled);
+        if (enabled && !companyAmount) setCompanyAmount(total.toFixed(2));
+      }} /><span><strong>Order received from a company</strong><small>Add the company amount and your commission separately.</small></span></label>
+      {companyOrder && <div className="company-order-fields">
+        <label>Company name (optional)<input value={companyName} onChange={event => setCompanyName(event.target.value)} maxLength={120} placeholder="e.g. CoolCare Services" /></label>
+        <div className="form-grid"><label>Company amount<input type="number" min="0" step="0.01" value={companyAmount} onChange={event => setCompanyAmount(event.target.value)} placeholder="1000" /></label><label>Your commission<input type="number" min="0" step="0.01" value={commission} onChange={event => setCommission(event.target.value)} placeholder="300" /></label></div>
+        <p>The client invoice includes this breakdown. Workers see only the total.</p>
+      </div>}
+      <div className="bill-total"><span>{companyOrder ? "Total amount (company + commission)" : "Total amount"}</span><strong>{money(orderTotal)}</strong></div>
       <div className="form-grid"><label>Order date<input type="date" value={date} onChange={event => setDate(event.target.value)} /></label><label>Time<input type="time" value={time} onChange={event => setTime(event.target.value)} /></label></div>
       <div className="bill-choice">
         <strong>How do you want to finish?</strong>

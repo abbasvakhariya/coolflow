@@ -8,6 +8,11 @@ export type InvoiceOrder = {
   date: string;
   time: string;
   amount: number;
+  companyOrder?: boolean;
+  companyName?: string;
+  companyAmount?: number;
+  commission?: number;
+  extraWorkRequests?: { status: "pending" | "approved" | "rejected"; items: { description: string; quantity: number; unitPrice: number }[] }[];
   workItems?: { service: string; quantity?: number; unitPrice?: number; lineTotal?: number }[];
 };
 export type InvoiceCompany = {
@@ -123,10 +128,15 @@ export async function createInvoiceFile(order: InvoiceOrder, company: InvoiceCom
   doc.text("QTY", 95, tableTop + 5.5, { align: "center" });
   doc.text("UNIT PRICE", 137.5, tableTop + 5.5, { align: "center" });
   doc.text("TOTAL", 182, tableTop + 5.5, { align: "center" });
-  const rows = order.workItems?.length ? order.workItems.map(item => ({
+  const baseRows = order.companyOrder ? [
+    { service: order.companyName ? `${order.companyName} order amount` : "Company order amount", quantity: 1, unitPrice: order.companyAmount || 0, lineTotal: order.companyAmount || 0 },
+    ...(order.commission ? [{ service: "Commission", quantity: 1, unitPrice: order.commission, lineTotal: order.commission }] : []),
+  ] : order.workItems?.length ? order.workItems.map(item => ({
     service: item.service, quantity: item.quantity || 1, unitPrice: item.unitPrice || 0,
     lineTotal: item.lineTotal ?? (item.quantity || 1) * (item.unitPrice || 0),
   })) : [{ service: order.service, quantity: 1, unitPrice: order.amount, lineTotal: order.amount }];
+  const approvedExtraRows = (order.extraWorkRequests || []).filter(request => request.status === "approved").flatMap(request => request.items.map(item => ({ service: item.description, quantity: item.quantity, unitPrice: item.unitPrice, lineTotal: item.quantity * item.unitPrice })));
+  const rows = [...baseRows, ...approvedExtraRows];
   const visibleRows = 13;
   for (let index = 0; index < visibleRows; index += 1) {
     const y = tableTop + headingHeight + index * rowHeight;
